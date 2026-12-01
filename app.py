@@ -93,7 +93,53 @@ def split_script(script: str) -> list[str]:
     pieces=[p.strip() for p in re.split(r"\n\s*\n|(?<=[.!?।])\s+(?=[A-Zअ-ह])", script) if p.strip()]
     return pieces or [script.strip()]
 
-def fallback_scenes(script: str) -> list[dict]:
+def character_scene_context(characters: list[dict]) -> str:
+    profiles = []
+    for character in characters:
+        profiles.append({
+            "name": character.get("name", ""),
+            "role": character.get("role", ""),
+            "appearance": character.get("appearance", ""),
+            "clothing": character.get("clothing", ""),
+            "personality": character.get("personality", ""),
+            "continuity_rules": character.get("continuity_notes", ""),
+            "description": character.get("description", "")
+        })
+    return json.dumps(profiles, ensure_ascii=False, indent=2)
+
+def apply_character_continuity(scenes: list[dict], characters: list[dict]) -> list[dict]:
+    usable = [c for c in characters if c.get("name", "").strip()]
+    for scene in scenes:
+        text = " ".join(str(scene.get(k, "")) for k in ("action", "dialogue", "visual_prompt", "title")).casefold()
+        selected = []
+        for character in usable:
+            name = character["name"].strip()
+            mentioned = any(str(value).casefold() == name.casefold() for value in (scene.get("characters") or []))
+            if not mentioned:
+                mentioned = name.casefold() in text
+            if mentioned:
+                selected.append(character)
+        scene["characters"] = [c["name"].strip() for c in selected]
+        visual_details = []
+        continuity_details = []
+        for character in selected:
+            identity = character.get("appearance") or character.get("description")
+            clothing = character.get("clothing")
+            if identity or clothing:
+                detail = f'{character["name"]}: ' + "; ".join(x for x in (identity, f"signature clothing: {clothing}" if clothing else None) if x)
+                visual_details.append(detail)
+            rules = character.get("continuity_notes")
+            if rules:
+                continuity_details.append(f'{character["name"]}: {rules}')
+        if visual_details:
+            scene["visual_prompt"] = (scene.get("visual_prompt", "").rstrip() +
+                " Character identity lock — preserve these exact designs: " + " | ".join(visual_details))
+        if continuity_details:
+            scene["continuity_notes"] = (scene.get("continuity_notes", "").rstrip() +
+                " Character continuity rules: " + " | ".join(continuity_details))
+    return scenes
+
+def fallback_scenes(script: str, characters: list[dict] | None = None) -> list[dict]:
     scenes=[]
     for n, text in enumerate(split_script(script), 1):
         scenes.append({
@@ -102,16 +148,35 @@ def fallback_scenes(script: str) -> list[dict]:
             "camera":"Establishing wide shot, then natural coverage","lighting":"Motivated cinematic lighting",
             "visual_prompt":f"Cinematic film still, {text}, coherent composition, detailed environment, {APP_NAME}",
             "dialogue":text if len(text)<500 else "","duration_seconds":max(4,min(15,len(text.split())/2.5)),
-            "continuity_notes":"Review character appearance, costumes and props against adjacent scenes."
+            "continuity_notes":"Maintain established character identities, costumes and props across adjacent scenes."
         })
-    return scenes
+    return apply_character_continuity(scenes, characters or [])
 
-async def make_scenes(script: str):
-    prompt=("Convert this screenplay into a JSON array of cinematic scenes. Each scene must have title, location, time_of_day, characters (array), action, emotion, camera, lighting, visual_prompt, dialogue, duration_seconds, continuity_notes. Preserve the plot. Return JSON only.")
+async def make_scenes(script: str, characters: list[dict] | None = None):
+    characters = characters or []
+    character_context = character_scene_context(characters)
+    prompt = (
+        "Convert the screenplay into a JSON object with a scenes array. Each scene must contain "
+        "title, location, time_of_day, characters (array of exact character names from the Character Bible), "
+        "action, emotion, camera, lighting, visual_prompt, dialogue, duration_seconds, continuity_notes. "
+        "Preserve the plot and screenplay language. Do not invent, rename, merge or redesign Character Bible entries. "
+        "When a listed character appears, use their exact canonical name in characters. "
+        "Every visual_prompt for a listed character must repeat their defining appearance and signature clothing. "
+        "Keep face, hair, age range, body type, costume colors and distinguishing traits unchanged between scenes. "
+        "Only change clothing when the screenplay explicitly requires a change, and explain it in continuity_notes. "
+        "Respect each character's continuity_rules. Do not place a character in a scene unless the screenplay supports it. "
+        "Return valid JSON only."
+    )
+    user_content = (
+        "CHARACTER BIBLE (authoritative identity and continuity reference):\n"
+        + character_context
+        + "\n\nSCREENPLAY:\n"
+        + script
+    )
     try:
         async with httpx.AsyncClient(timeout=90) as client:
             response=await client.post(OLLAMA_URL.rstrip("/")+"/api/chat",json={
-                "model":OLLAMA_MODEL,"messages":[{"role":"system","content":prompt},{"role":"user","content":script}],
+                "model":OLLAMA_MODEL,"messages":[{"role":"system","content":prompt},{"role":"user","content":user_content}],
                 "stream":False,"format":"json"})
             response.raise_for_status()
             raw=response.json().get("message",{}).get("content","")
@@ -120,12 +185,16 @@ async def make_scenes(script: str):
             if not isinstance(values,list) or not values: raise ValueError("No scenes returned")
             result=[]
             for n,item in enumerate(values,1):
+                if not isinstance(item, dict):
+                    continue
                 item={k:v for k,v in item.items() if k in {"title","location","time_of_day","characters","action","emotion","camera","lighting","visual_prompt","dialogue","duration_seconds","continuity_notes"}}
                 item.setdefault("title",f"Scene {n}"); item.setdefault("visual_prompt",item.get("action","Cinematic scene"))
-                result.append({"id":str(uuid.uuid4()),"number":n,"location":"Unspecified","time_of_day":"Unspecified","characters":[],"action":"","emotion":"","camera":"Wide cinematic shot","lighting":"Natural cinematic lighting","visual_prompt":"","dialogue":"","duration_seconds":5,"continuity_notes":"Check continuity.",**item})
-            return result,"ollama"
+                result.append({"id":str(uuid.uuid4()),"number":n,"location":"Unspecified","time_of_day":"Unspecified","characters":[],"action":"","emotion":"","camera":"Wide cinematic shot","lighting":"Natural cinematic lighting","visual_prompt":"","dialogue":"","duration_seconds":5,"continuity_notes":"Maintain character identity and costume continuity.",**item})
+            if not result:
+                raise ValueError("No valid scenes returned")
+            return apply_character_continuity(result, characters),"ollama"
     except Exception:
-        return fallback_scenes(script),"offline-fallback"
+        return fallback_scenes(script, characters),"offline-fallback"
 
 @app.on_event("startup")
 def startup():
@@ -165,7 +234,7 @@ def project(project_id: str):
 async def breakdown(project_id: str):
     p=get(project_id)
     if not p: raise HTTPException(404,"Project not found")
-    p["scenes"],engine=await make_scenes(p["script"]); p["updated_at"]=now(); save(p)
+    p["scenes"],engine=await make_scenes(p["script"], p.get("characters", [])); p["updated_at"]=now(); save(p)
     return {"project":p,"engine":engine}
 
 @app.get("/api/projects/{project_id}/characters")
