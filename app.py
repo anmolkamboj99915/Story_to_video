@@ -89,6 +89,14 @@ class CharacterPatch(BaseModel):
     voice: str | None = None
     continuity_notes: str | None = None
 
+class ComfyImageRequest(BaseModel):
+    workflow: dict[str, Any]
+    positive_prompt_node_id: str
+    positive_prompt_input: str = "text"
+    negative_prompt_node_id: str | None = None
+    negative_prompt_input: str = "text"
+    negative_prompt: str = "low quality, blurry, distorted anatomy, inconsistent character design"
+
 def split_script(script: str) -> list[str]:
     pieces=[p.strip() for p in re.split(r"\n\s*\n|(?<=[.!?।])\s+(?=[A-Zअ-ह])", script) if p.strip()]
     return pieces or [script.strip()]
@@ -323,6 +331,88 @@ def export_project(project_id: str):
     p=get(project_id)
     if not p: raise HTTPException(404,"Project not found")
     return JSONResponse(p,headers={"Content-Disposition":f'attachment; filename="{p["title"]}.json"'})
+
+@app.post("/api/projects/{project_id}/scenes/{scene_id}/generate-image")
+async def generate_scene_image(project_id: str, scene_id: str, payload: ComfyImageRequest):
+    p = get(project_id)
+    if not p:
+        raise HTTPException(404, "Project not found")
+    scene = next((s for s in p.get("scenes", []) if s["id"] == scene_id), None)
+    if not scene:
+        raise HTTPException(404, "Scene not found")
+    workflow = json.loads(json.dumps(payload.workflow))
+    positive_node = workflow.get(payload.positive_prompt_node_id)
+    if not isinstance(positive_node, dict) or not isinstance(positive_node.get("inputs"), dict):
+        raise HTTPException(400, "Positive prompt node ID is missing or has no inputs")
+    if payload.positive_prompt_input not in positive_node["inputs"]:
+        raise HTTPException(400, "Positive prompt input does not exist on the selected node")
+    positive_node["inputs"][payload.positive_prompt_input] = scene.get("visual_prompt") or scene.get("action", "")
+    if payload.negative_prompt_node_id:
+        negative_node = workflow.get(payload.negative_prompt_node_id)
+        if not isinstance(negative_node, dict) or not isinstance(negative_node.get("inputs"), dict):
+            raise HTTPException(400, "Negative prompt node ID is missing or has no inputs")
+        if payload.negative_prompt_input not in negative_node["inputs"]:
+            raise HTTPException(400, "Negative prompt input does not exist on the selected node")
+        negative_node["inputs"][payload.negative_prompt_input] = payload.negative_prompt
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(COMFYUI_URL.rstrip("/") + "/prompt", json={
+                "prompt": workflow,
+                "client_id": str(uuid.uuid4())
+            })
+            response.raise_for_status()
+            result = response.json()
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(502, f"ComfyUI rejected the workflow: {exc.response.text[:500]}")
+    except Exception as exc:
+        raise HTTPException(503, f"ComfyUI is unavailable from this server: {str(exc)[:300]}")
+    prompt_id = result.get("prompt_id")
+    if not prompt_id:
+        raise HTTPException(502, "ComfyUI did not return a prompt_id")
+    scene.setdefault("image_generations", []).append({
+        "prompt_id": prompt_id,
+        "status": "queued",
+        "created_at": now(),
+        "workflow": "ComfyUI"
+    })
+    p["updated_at"] = now()
+    save(p)
+    return {"prompt_id": prompt_id, "status": "queued", "scene_id": scene_id}
+
+@app.get("/api/projects/{project_id}/scenes/{scene_id}/images/{prompt_id}")
+async def scene_image_status(project_id: str, scene_id: str, prompt_id: str):
+    p = get(project_id)
+    if not p:
+        raise HTTPException(404, "Project not found")
+    scene = next((s for s in p.get("scenes", []) if s["id"] == scene_id), None)
+    if not scene:
+        raise HTTPException(404, "Scene not found")
+    job = next((j for j in scene.get("image_generations", []) if j.get("prompt_id") == prompt_id), None)
+    if not job:
+        raise HTTPException(404, "Image generation job not found")
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.get(COMFYUI_URL.rstrip("/") + "/history/" + prompt_id)
+            response.raise_for_status()
+            history = response.json()
+    except Exception as exc:
+        raise HTTPException(503, f"Cannot read ComfyUI job status: {str(exc)[:300]}")
+    entry = history.get(prompt_id, {})
+    outputs = []
+    for node_id, node_output in entry.get("outputs", {}).items():
+        for image_item in node_output.get("images", []):
+            outputs.append({
+                "node_id": node_id,
+                "filename": image_item.get("filename"),
+                "subfolder": image_item.get("subfolder", ""),
+                "type": image_item.get("type", "output"),
+                "url": COMFYUI_URL.rstrip("/") + "/view?" + httpx.QueryParams(image_item).to_str()
+            })
+    status = "completed" if outputs else ("failed" if entry.get("status", {}).get("status_str") == "error" else "running")
+    job.update({"status": status, "images": outputs})
+    p["updated_at"] = now()
+    save(p)
+    return {"prompt_id": prompt_id, "status": status, "images": outputs}
 
 @app.post("/api/projects/{project_id}/scenes/{scene_id}/generate-video")
 def video_not_configured(project_id: str, scene_id: str):
