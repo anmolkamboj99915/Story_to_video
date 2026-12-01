@@ -1,11 +1,12 @@
 from __future__ import annotations
-import json, os, re, sqlite3, uuid
+import json, os, re, sqlite3, uuid, shutil, subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 import httpx
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, JSONResponse
+import imageio_ffmpeg
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from pydantic import BaseModel, Field
 
 APP_NAME = os.getenv("APP_NAME", "Story to Cinema")
@@ -13,6 +14,9 @@ DB_PATH = os.getenv("DATABASE_PATH", "story_to_cinema.db")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
 COMFYUI_URL = os.getenv("COMFYUI_URL", "http://127.0.0.1:8188")
+MEDIA_ROOT = Path(os.getenv("MEDIA_ROOT", "media_assets")).resolve()
+RENDER_ROOT = Path(os.getenv("RENDER_ROOT", "renders")).resolve()
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 
 app = FastAPI(title=APP_NAME, version="0.2.0")
 
@@ -124,7 +128,12 @@ class TimelineClip(BaseModel):
     volume: float = Field(default=1, ge=0, le=2)
 
 class TimelineInput(BaseModel):
-    clips: list[TimelineClip] = []
+    clips: list[TimelineClip] = Field(default_factory=list)
+
+class RenderInput(BaseModel):
+    width: int = Field(default=1280, ge=320, le=1920)
+    height: int = Field(default=720, ge=320, le=1920)
+    fps: int = Field(default=24, ge=12, le=60)
 
 def split_script(script: str) -> list[str]:
     pieces=[p.strip() for p in re.split(r"\n\s*\n|(?<=[.!?।])\s+(?=[A-Zअ-ह])", script) if p.strip()]
@@ -617,6 +626,142 @@ async def scene_audio_status(project_id: str, scene_id: str, prompt_id: str):
     p["updated_at"] = now()
     save(p)
     return {"prompt_id": prompt_id, "status": status, "outputs": outputs}
+
+@app.put("/api/assets/{filename}")
+async def upload_media(filename: str, request: Request):
+    safe_name = Path(filename).name
+    if safe_name != filename or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,120}", safe_name):
+        raise HTTPException(400, "Invalid filename")
+    suffix = Path(safe_name).suffix.lower()
+    if suffix not in {".png", ".jpg", ".jpeg", ".webp", ".mp4", ".mov", ".webm", ".mp3", ".wav", ".m4a", ".aac", ".ogg"}:
+        raise HTTPException(415, "Unsupported media type")
+    body = await request.body()
+    if not body or len(body) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "File is empty or exceeds the 100 MB upload limit")
+    MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
+    target = (MEDIA_ROOT / safe_name).resolve()
+    if MEDIA_ROOT not in target.parents:
+        raise HTTPException(400, "Invalid upload path")
+    target.write_bytes(body)
+    return {"filename": safe_name, "url": f"/media/{safe_name}", "bytes": len(body)}
+
+@app.get("/media/{filename}")
+def get_media(filename: str):
+    safe_name = Path(filename).name
+    target = (MEDIA_ROOT / safe_name).resolve()
+    if MEDIA_ROOT not in target.parents or not target.is_file():
+        raise HTTPException(404, "Media asset not found")
+    return FileResponse(target)
+
+@app.post("/api/projects/{project_id}/render")
+def render_project(project_id: str, payload: RenderInput):
+    p = get(project_id)
+    if not p:
+        raise HTTPException(404, "Project not found")
+    clips = p.get("timeline", {}).get("clips", [])
+    if not clips:
+        raise HTTPException(400, "Add media clips to the timeline before rendering")
+    ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+    RENDER_ROOT.mkdir(parents=True, exist_ok=True)
+    project_dir = (RENDER_ROOT / project_id).resolve()
+    if RENDER_ROOT not in project_dir.parents:
+        raise HTTPException(400, "Invalid project render path")
+    project_dir.mkdir(parents=True, exist_ok=True)
+    output = project_dir / f"{uuid.uuid4().hex}.mp4"
+    inputs = []
+    filters = []
+    video_labels = []
+    audio_labels = []
+    duration = max(float(c["start_seconds"]) + float(c["duration_seconds"]) for c in clips)
+    command = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+    for clip in clips:
+        url = str(clip.get("asset_url", ""))
+        filename = Path(url.split("?", 1)[0]).name
+        source = (MEDIA_ROOT / filename).resolve()
+        if not url.startswith("/media/") or MEDIA_ROOT not in source.parents or not source.is_file():
+            raise HTTPException(400, f"Timeline asset must be uploaded to this project service first: {url}")
+        media_kind = clip.get("media_kind")
+        start = float(clip["start_seconds"])
+        length = float(clip["duration_seconds"])
+        if media_kind in {"image", "video"}:
+            if media_kind == "image":
+                command += ["-loop", "1", "-t", str(length), "-i", str(source)]
+            else:
+                command += ["-stream_loop", "-1", "-t", str(length), "-i", str(source)]
+            inputs.append((media_kind, clip, len(inputs)))
+        elif media_kind in {"voice", "music", "sfx"}:
+            command += ["-i", str(source)]
+            inputs.append((media_kind, clip, len(inputs)))
+    if not inputs:
+        raise HTTPException(400, "No renderable media clips found")
+    filters.append(f"color=c=black:s={payload.width}x{payload.height}:r={payload.fps}:d={duration}[base0]")
+    base = "base0"
+    video_index = 0
+    for media_kind, clip, input_index in inputs:
+        start = float(clip["start_seconds"])
+        length = float(clip["duration_seconds"])
+        end = start + length
+        if media_kind in {"image", "video"}:
+            label = f"v{video_index}"
+            filters.append(
+                f"[{input_index}:v]scale={payload.width}:{payload.height}:force_original_aspect_ratio=decrease,"
+                f"pad={payload.width}:{payload.height}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+                f"trim=duration={length},setpts=PTS-STARTPTS+{start}/TB[{label}]"
+            )
+            next_base = f"base{video_index+1}"
+            filters.append(f"[{base}][{label}]overlay=0:0:enable='between(t,{start},{end})'[{next_base}]")
+            base = next_base
+            video_index += 1
+        else:
+            label = f"a{len(audio_labels)}"
+            delay = int(start * 1000)
+            volume = float(clip.get("volume", 1))
+            filters.append(
+                f"[{input_index}:a]atrim=duration={length},asetpts=PTS-STARTPTS,"
+                f"volume={volume},adelay={delay}|{delay}[{label}]"
+            )
+            audio_labels.append(label)
+    if audio_labels:
+        joined = "".join(f"[{label}]" for label in audio_labels)
+        filters.append(f"{joined}amix=inputs={len(audio_labels)}:duration=longest:dropout_transition=2[aout]")
+        command += ["-filter_complex", ";".join(filters), "-map", f"[{base}]", "-map", "[aout]"]
+    else:
+        command += ["-filter_complex", ";".join(filters), "-map", f"[{base}]"]
+    command += ["-t", str(duration), "-r", str(payload.fps), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
+    if audio_labels:
+        command += ["-c:a", "aac", "-shortest"]
+    command += [str(output)]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=900, check=False)
+    except subprocess.TimeoutExpired:
+        raise HTTPException(504, "Render exceeded the 15-minute execution limit")
+    if result.returncode != 0 or not output.is_file() or output.stat().st_size == 0:
+        detail = (result.stderr or "FFmpeg did not produce an output file")[-1800:]
+        raise HTTPException(500, f"FFmpeg render failed: {detail}")
+    return {
+        "status": "completed",
+        "filename": output.name,
+        "url": f"/api/projects/{project_id}/renders/{output.name}",
+        "duration_seconds": duration,
+        "bytes": output.stat().st_size,
+        "ffmpeg": "imageio-ffmpeg"
+    }
+
+@app.get("/api/projects/{project_id}/renders/{filename}")
+def download_render(project_id: str, filename: str):
+    p = get(project_id)
+    if not p:
+        raise HTTPException(404, "Project not found")
+    safe_name = Path(filename).name
+    target = (RENDER_ROOT / project_id / safe_name).resolve()
+    project_dir = (RENDER_ROOT / project_id).resolve()
+    if project_dir not in target.parents or not target.is_file() or target.suffix.lower() != ".mp4":
+        raise HTTPException(404, "Rendered video not found")
+    return FileResponse(target, media_type="video/mp4", filename=f"{p.get('title','story')}.mp4")
+
+@app.get("/api/render-capabilities")
+def render_capabilities():
+    return {"ffmpeg_available": True, "binary": "imageio-ffmpeg", "supported_tracks": ["video", "image", "voice", "music", "sfx"], "upload_limit_bytes": MAX_UPLOAD_BYTES}
 
 @app.get("/api/projects/{project_id}/timeline")
 def get_timeline(project_id: str):
