@@ -1,9 +1,9 @@
 from __future__ import annotations
-import json, os, re, sqlite3, uuid, shutil, subprocess
+import json, os, re, sqlite3, uuid, shutil, subprocess, mimetypes
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode, quote
 import httpx
 import imageio_ffmpeg
 import psycopg
@@ -21,6 +21,8 @@ COMFYUI_URL = os.getenv("COMFYUI_URL", "http://127.0.0.1:8188")
 MEDIA_ROOT = Path(os.getenv("MEDIA_ROOT", "media_assets")).resolve()
 RENDER_ROOT = Path(os.getenv("RENDER_ROOT", "renders")).resolve()
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+BLOB_READ_WRITE_TOKEN = os.getenv("BLOB_READ_WRITE_TOKEN", "").strip()
+BLOB_HOST_SUFFIX = ".blob.vercel-storage.com"
 
 app = FastAPI(title=APP_NAME, version="0.2.0")
 
@@ -83,6 +85,59 @@ def all_projects():
 
 def now():
     return datetime.now(timezone.utc).isoformat()
+
+def upload_blob(pathname: str, content: bytes, content_type: str) -> dict:
+    if not BLOB_READ_WRITE_TOKEN:
+        raise RuntimeError("Vercel Blob is not configured. Set BLOB_READ_WRITE_TOKEN in Render.")
+    safe_path = quote(pathname.lstrip("/"), safe="/")
+    try:
+        with httpx.Client(timeout=180) as client:
+            response = client.put(
+                f"https://blob.vercel-storage.com/{safe_path}",
+                content=content,
+                headers={
+                    "Authorization": f"Bearer {BLOB_READ_WRITE_TOKEN}",
+                    "x-api-version": "7",
+                    "x-content-type": content_type or "application/octet-stream",
+                    "Content-Type": "application/octet-stream",
+                },
+            )
+            response.raise_for_status()
+            result = response.json()
+    except httpx.HTTPStatusError as exc:
+        raise RuntimeError(f"Vercel Blob upload failed ({exc.response.status_code}): {exc.response.text[:300]}") from exc
+    except Exception as exc:
+        raise RuntimeError(f"Vercel Blob upload failed: {str(exc)[:300]}") from exc
+    if not result.get("url"):
+        raise RuntimeError("Vercel Blob did not return a public URL")
+    return result
+
+def materialize_asset(asset_url: str, cache_dir: Path) -> Path:
+    if asset_url.startswith("/media/"):
+        filename = Path(asset_url.split("?", 1)[0]).name
+        source = (MEDIA_ROOT / filename).resolve()
+        if MEDIA_ROOT not in source.parents or not source.is_file():
+            raise HTTPException(400, f"Timeline asset is missing: {asset_url}")
+        return source
+    parsed = urlsplit(asset_url)
+    if parsed.scheme != "https" or not (parsed.hostname or "").endswith(BLOB_HOST_SUFFIX):
+        raise HTTPException(400, f"Unsupported timeline asset URL: {asset_url}")
+    suffix = Path(parsed.path).suffix.lower()
+    if suffix not in {".png", ".jpg", ".jpeg", ".webp", ".mp4", ".mov", ".webm", ".mp3", ".wav", ".m4a", ".aac", ".ogg"}:
+        raise HTTPException(415, f"Unsupported timeline asset type: {suffix}")
+    target = (cache_dir / f"{uuid.uuid4().hex}{suffix}").resolve()
+    if cache_dir.resolve() not in target.parents:
+        raise HTTPException(400, "Invalid media cache path")
+    try:
+        with httpx.Client(timeout=180, follow_redirects=True) as client:
+            response = client.get(asset_url)
+            response.raise_for_status()
+        if not response.content:
+            raise ValueError("Remote asset is empty")
+        target.write_bytes(response.content)
+    except Exception as exc:
+        raise HTTPException(502, f"Could not download persistent media asset: {str(exc)[:300]}")
+    return target
 
 class ProjectInput(BaseModel):
     title: str = "Untitled Story"
@@ -311,6 +366,10 @@ def database_status():
 @app.get("/api/config")
 def config():
     return {"app_name":APP_NAME,"ollama_model":OLLAMA_MODEL,"ollama_url":OLLAMA_URL,"comfyui_url":COMFYUI_URL,"generation":"local-only"}
+
+@app.get("/api/storage")
+def storage_status():
+    return {"provider": "vercel_blob" if BLOB_READ_WRITE_TOKEN else "local_filesystem", "connected": bool(BLOB_READ_WRITE_TOKEN), "persistent": bool(BLOB_READ_WRITE_TOKEN), "upload_limit_bytes": MAX_UPLOAD_BYTES}
 
 @app.post("/api/projects")
 def create_project(payload: ProjectInput):
@@ -698,12 +757,20 @@ async def upload_media(filename: str, request: Request):
     body = await request.body()
     if not body or len(body) > MAX_UPLOAD_BYTES:
         raise HTTPException(413, "File is empty or exceeds the 100 MB upload limit")
+    content_type = request.headers.get("content-type") or mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
+    if BLOB_READ_WRITE_TOKEN:
+        blob_path = f"story-to-video/assets/{uuid.uuid4().hex}/{safe_name}"
+        try:
+            uploaded = upload_blob(blob_path, body, content_type)
+        except RuntimeError as exc:
+            raise HTTPException(502, str(exc))
+        return {"filename": safe_name, "url": uploaded["url"], "pathname": uploaded.get("pathname", blob_path), "bytes": len(body), "storage": "vercel_blob"}
     MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
     target = (MEDIA_ROOT / safe_name).resolve()
     if MEDIA_ROOT not in target.parents:
         raise HTTPException(400, "Invalid upload path")
     target.write_bytes(body)
-    return {"filename": safe_name, "url": f"/media/{safe_name}", "bytes": len(body)}
+    return {"filename": safe_name, "url": f"/media/{safe_name}", "bytes": len(body), "storage": "local_filesystem"}
 
 @app.get("/media/{filename}")
 def get_media(filename: str):
@@ -738,12 +805,11 @@ def render_project(project_id: str, payload: RenderInput):
         "-f", "lavfi", "-i",
         f"color=c=black:s={payload.width}x{payload.height}:r={payload.fps}:d={duration}"
     ]
+    cache_dir = (MEDIA_ROOT / "render-cache" / project_id).resolve()
+    cache_dir.mkdir(parents=True, exist_ok=True)
     for clip in clips:
         url = str(clip.get("asset_url", ""))
-        filename = Path(url.split("?", 1)[0]).name
-        source = (MEDIA_ROOT / filename).resolve()
-        if not url.startswith("/media/") or MEDIA_ROOT not in source.parents or not source.is_file():
-            raise HTTPException(400, f"Timeline asset must be uploaded to this project service first: {url}")
+        source = materialize_asset(url, cache_dir)
         media_kind = clip.get("media_kind")
         start = float(clip["start_seconds"])
         length = float(clip["duration_seconds"])
@@ -802,12 +868,24 @@ def render_project(project_id: str, payload: RenderInput):
     if result.returncode != 0 or not output.is_file() or output.stat().st_size == 0:
         detail = (result.stderr or "FFmpeg did not produce an output file")[-1800:]
         raise HTTPException(500, f"FFmpeg render failed: {detail}")
+    if BLOB_READ_WRITE_TOKEN:
+        blob_path = f"story-to-video/renders/{project_id}/{output.name}"
+        try:
+            uploaded = upload_blob(blob_path, output.read_bytes(), "video/mp4")
+        except RuntimeError as exc:
+            raise HTTPException(502, str(exc))
+        render_url = uploaded["url"]
+        storage = "vercel_blob"
+    else:
+        render_url = f"/api/projects/{project_id}/renders/{output.name}"
+        storage = "local_filesystem"
     return {
         "status": "completed",
         "filename": output.name,
-        "url": f"/api/projects/{project_id}/renders/{output.name}",
+        "url": render_url,
         "duration_seconds": duration,
         "bytes": output.stat().st_size,
+        "storage": storage,
         "ffmpeg": "imageio-ffmpeg"
     }
 
@@ -825,7 +903,7 @@ def download_render(project_id: str, filename: str):
 
 @app.get("/api/render-capabilities")
 def render_capabilities():
-    return {"ffmpeg_available": True, "binary": "imageio-ffmpeg", "supported_tracks": ["video", "image", "voice", "music", "sfx"], "upload_limit_bytes": MAX_UPLOAD_BYTES}
+    return {"ffmpeg_available": True, "binary": "imageio-ffmpeg", "supported_tracks": ["video", "image", "voice", "music", "sfx"], "upload_limit_bytes": MAX_UPLOAD_BYTES, "media_storage": "vercel_blob" if BLOB_READ_WRITE_TOKEN else "local_filesystem", "persistent_media": bool(BLOB_READ_WRITE_TOKEN)}
 
 @app.get("/api/projects/{project_id}/timeline")
 def get_timeline(project_id: str):
@@ -893,7 +971,7 @@ def home():
 <div style="display:flex;flex-direction:column;gap:14px"><div class="card quick"><div class="eyebrow">START CREATING</div><h2>Have a story in mind?</h2><p>Start with a screenplay. The studio can break it into editable scenes and visual prompts.</p><button class="primary" onclick="show('studio')">Open Story Studio →</button></div><div class="card"><div class="sectionhead"><h2>Service connections</h2><span class="tag">LIVE CHECK</span></div><div class="service"><span>Web application</span><b class="good">Online</b></div><div class="service"><span>Ollama local AI</span><b id="ollamaStatus">Checking</b></div><div class="service"><span>ComfyUI images</span><b id="comfyStatus">Checking</b></div><div class="service"><span>Video renderer</span><b class="bad">Not configured</b></div></div></div></div>
 <div class="card" style="margin-top:16px"><div class="sectionhead"><h2>Development roadmap</h2><button onclick="show('pipeline')">Open pipeline →</button></div><div class="roadmap"><div class="roaditem"><strong>01 · Script to scenes</strong><span class="good">Implemented</span></div><div class="roaditem"><strong>02 · Character consistency</strong><span class="good">Implemented · Character Bible</span></div><div class="roaditem"><strong>03 · Scene image generation</strong><span>ComfyUI adapter · endpoint required</span></div><div class="roaditem"><strong>04 · Video generation</strong><span>ComfyUI adapter · video workflow required</span></div><div class="roaditem"><strong>05 · Voice, music and SFX</strong><span>ComfyUI audio adapter · workflow required</span></div><div class="roaditem"><strong>06 · Timeline and MP4 export</strong><span class="good">Timeline and FFmpeg render implemented</span></div></div></div>
 </section>
-<section class="view" id="studio"><div class="eyebrow">CREATION WORKSPACE</div><h1>Story Studio</h1><p class="lead">Create a project, generate its scene breakdown, and edit every scene.</p><div class="workspace"><div class="card"><h2>New screenplay</h2><label class="field">PROJECT NAME<input id="title" value="Untitled Story"></label><label class="field">SCRIPT / STORY<textarea id="script" placeholder="Paste your story here. Hindi, Hinglish and English are supported."></textarea></label><div class="two"><label class="field">VISUAL STYLE<select id="style"><option>Cinematic realism</option><option>Photorealistic</option><option>Animation</option><option>Documentary</option></select></label><label class="field">ASPECT RATIO<select id="ratio"><option>16:9</option><option>9:16</option><option>1:1</option></select></label></div><button class="primary" id="make" style="width:100%" onclick="createProject()">✦ Generate scene breakdown</button><p class="muted" style="font-size:11px;margin-top:12px">Scene breakdown uses Ollama if reachable; otherwise the offline fallback is used.</p></div><div class="card"><div class="sectionhead"><h2>Scene editor</h2><div class="toolbar"><button id="export" disabled onclick="exportProject()">Export JSON ↓</button><button onclick="show('projects')">Projects</button></div></div><div id="board" class="empty">Create a project or open one from My Projects. Your editable scene cards will appear here.</div></div></div>
+<section class="view" id="studio"><div class="eyebrow">CREATION WORKSPACE</div><h1>Story Studio</h1><p class="lead">Create a project, generate its scene breakdown, and edit every scene.</p><div class="workspace"><div class="card"><h2>New screenplay</h2><label class="field">PROJECT NAME<input id="title" value="Untitled Story"></label><label class="field">SCRIPT / STORY<textarea id="script" placeholder="Paste your story here. Hindi, Hinglish and English are supported."></textarea></label><div class="two"><label class="field">VISUAL STYLE<select id="style"><option>Cinematic realism</option><option>Photorealistic</option><option>Animation</option><option>Documentary</option></select></label><label class="field">ASPECT RATIO<select id="ratio"><option>16:9</option><option>9:16</option><option>1:1</option></select></label></div><button class="primary" id="make" style="width:100%" onclick="createProject()">＋ Create project</button><button id="breakdown" style="width:100%;margin-top:8px" onclick="generateBreakdown()" disabled>✦ Generate scene breakdown</button><p class="muted" style="font-size:11px;margin-top:12px">Project creation saves your screenplay first. Scene breakdown can be generated separately and retried without losing the project.</p></div><div class="card"><div class="sectionhead"><h2>Scene editor</h2><div class="toolbar"><button id="export" disabled onclick="exportProject()">Export JSON ↓</button><button onclick="show('projects')">Projects</button></div></div><div id="board" class="empty">Create a project or open one from My Projects. Your editable scene cards will appear here.</div></div></div>
 <div class="card" style="margin-top:16px">
   <div class="sectionhead"><h2>Character Bible</h2><span class="tag">CONTINUITY PROFILES</span></div>
   <p class="muted" style="font-size:12px">Define recurring characters once. Keep appearance, costume and personality notes consistent across scenes.</p>
@@ -935,15 +1013,16 @@ def home():
 <section class="view" id="pipeline"><div class="eyebrow">PRODUCTION WORKFLOW</div><h1>Production Pipeline</h1><p class="lead">Current implementation status and the remaining steps to MP4 output.</p><div class="card"><div class="roadmap"><div class="roaditem"><strong>01 · Script ingestion</strong><span class="good">Working · project API</span></div><div class="roaditem"><strong>02 · Scene breakdown</strong><span class="good">Working · Ollama / fallback</span></div><div class="roaditem"><strong>03 · Scene editing</strong><span class="good">Working · edit / reorder / delete</span></div><div class="roaditem"><strong>04 · Character bible</strong><span class="good">Implemented · profile CRUD and scene prompt injection</span></div><div class="roaditem"><strong>05 · Image generation</strong><span>ComfyUI adapter implemented · needs reachable ComfyUI</span></div><div class="roaditem"><strong>06 · Video clips</strong><span>Image-to-video adapter implemented · workflow required</span></div><div class="roaditem"><strong>07 · Narration and sound</strong><span>Audio workflow adapter implemented · workflow required</span></div><div class="roaditem"><strong>08 · Final render</strong><span class="good">Multi-track FFmpeg render implemented</span></div><div class="roaditem"><strong>09 · Export MP4</strong><span class="good">MP4 preview and download implemented</span></div></div></div><div class="card" style="margin-top:16px"><h2>Deployment environment</h2><div class="service"><span>Hosting</span><b>Render · Singapore · Free</b></div><div class="service"><span>Backend</span><b>Python / FastAPI</b></div><div class="service"><span>Database</span><b>SQLite · ephemeral free disk</b></div><div class="service"><span>Source control</span><b>GitHub · main branch</b></div></div></section>
 </main></div><div class="toast" id="toast"></div>
 <script>
-let current=null,projectsCache=[];const $=id=>document.getElementById(id);const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));async function api(url,opts={}){let r=await fetch(url,{headers:{'Content-Type':'application/json'},...opts});let d=await r.json();if(!r.ok)throw Error(d.detail||r.statusText);return d}function toast(s){$('toast').textContent=s;$('toast').style.display='block';setTimeout(()=>$('toast').style.display='none',3500)}
+let current=null,projectsCache=[];const $=id=>document.getElementById(id);const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));async function api(url,opts={}){let r=await fetch(url,{headers:{'Content-Type':'application/json'},...opts});let raw=await r.text(),d={};try{d=raw?JSON.parse(raw):{}}catch{d={detail:raw||r.statusText}}if(!r.ok)throw Error(d.detail||r.statusText);return d}function toast(s){$('toast').textContent=s;$('toast').style.display='block';setTimeout(()=>$('toast').style.display='none',3500)}
 function show(id){document.querySelectorAll('.view').forEach(v=>v.classList.toggle('active',v.id===id));document.querySelectorAll('.nav').forEach(v=>v.classList.toggle('active',v.dataset.view===id));$('crumb').textContent=id.toUpperCase();if(id==='projects')loadProjects();if(id==='dashboard')refreshAll()}
 document.querySelectorAll('.nav').forEach(b=>b.addEventListener('click',()=>show(b.dataset.view)));
 function projectRow(p){let count=(p.scenes||[]).length;return '<div class="projectrow" onclick="openProject(\''+p.id+'\')"><div class="fileicon">▤</div><div class="projectmeta"><div class="projectname">'+esc(p.title)+'</div><div class="projectsub">'+count+' scenes · Updated '+new Date(p.updated_at).toLocaleString()+'</div></div><span class="pill '+(count?'':'draft')+'">'+(count?'SCENES READY':'DRAFT')+'</span></div>'}
 async function refreshAll(){try{let [d,h]=await Promise.all([api('/api/dashboard'),api('/health')]);projectsCache=d.recent_projects||[];$('statProjects').textContent=d.total_projects;$('statScenes').textContent=d.total_scenes;$('statReady').textContent=d.projects_with_scenes;$('statStatus').textContent='ONLINE';$('ollamaStatus').textContent=h.ollama_connected?'Connected':'Offline';$('ollamaStatus').className=h.ollama_connected?'good':'bad';$('comfyStatus').textContent=h.comfyui_connected?'Connected':'Offline';$('comfyStatus').className=h.comfyui_connected?'good':'bad';$('sideStatus').innerHTML='<span class="good">● Service online</span>';let html=projectsCache.length?projectsCache.map(projectRow).join(''):'<div class="empty">No projects yet.<br>Start your first story using the New project button.</div>';$('recentProjects').innerHTML=html}catch(e){$('statStatus').textContent='ERROR';$('sideStatus').textContent='API check failed';toast(e.message)}}
 async function loadProjects(){try{projectsCache=await api('/api/projects');$('allProjects').innerHTML=projectsCache.length?projectsCache.map(projectRow).join(''):'<div class="empty">No projects yet. Create your first screenplay project.</div>'}catch(e){toast(e.message)}}
-async function createProject(){let script=$('script').value.trim();if(!script)return toast('Paste a story first.');$('make').disabled=true;$('make').textContent='Generating scenes…';try{current=await api('/api/projects',{method:'POST',body:JSON.stringify({title:$('title').value,script,visual_style:$('style').value,aspect_ratio:$('ratio').value})});let result=await api('/api/projects/'+current.id+'/breakdown',{method:'POST'});current=result.project;renderScenes();await loadCharacters();await loadTimeline();$('export').disabled=false;toast('Project created · '+result.engine);refreshAll()}catch(e){toast(e.message)}finally{$('make').disabled=false;$('make').textContent='✦ Generate scene breakdown'}}
+async function createProject(){let script=$('script').value.trim();if(!script)return toast('Paste a story first.');$('make').disabled=true;$('make').textContent='Creating project…';try{current=await api('/api/projects',{method:'POST',body:JSON.stringify({title:$('title').value.trim()||'Untitled Story',script,visual_style:$('style').value,aspect_ratio:$('ratio').value})});$('breakdown').disabled=false;renderScenes();await loadCharacters();await loadTimeline();$('export').disabled=false;show('studio');toast('Project saved. Generate its scene breakdown when ready.');refreshAll();loadProjects()}catch(e){toast('Project creation failed: '+e.message)}finally{$('make').disabled=false;$('make').textContent='＋ Create project'}}
+async function generateBreakdown(){if(!current)return toast('Create or open a project first.');$('breakdown').disabled=true;$('breakdown').textContent='Generating scenes…';try{let result=await api('/api/projects/'+current.id+'/breakdown',{method:'POST'});current=result.project;renderScenes();toast('Scene breakdown ready · '+result.engine);refreshAll()}catch(e){toast('Project is saved. Scene breakdown failed: '+e.message)}finally{$('breakdown').disabled=false;$('breakdown').textContent='✦ Generate scene breakdown'}}
 function renderScenes(){let a=current?.scenes||[];$('board').className='';$('board').innerHTML=a.length?a.map((s,i)=>'<article class="scene" data-id="'+s.id+'"><div class="scenehead"><span>SCENE '+String(i+1).padStart(2,'0')+'</span><div class="toolbar"><button onclick="moveScene(\''+s.id+'\',-1)">↑</button><button onclick="moveScene(\''+s.id+'\',1)">↓</button><button onclick="deleteScene(\''+s.id+'\')">Delete</button><button onclick="generateSceneImage(\''+s.id+'\')">Generate image</button><button onclick="generateSceneVideo(\''+s.id+'\')">Image → video</button><button onclick="generateSceneAudio(\''+s.id+'\')">Generate audio</button></div></div><label class="field">TITLE<input data-k="title" value="'+esc(s.title)+'"></label><div class="two"><label class="field">LOCATION<input data-k="location" value="'+esc(s.location)+'"></label><label class="field">TIME OF DAY<input data-k="time_of_day" value="'+esc(s.time_of_day)+'"></label></div><label class="field">CHARACTERS<input data-k="characters" value="'+esc((s.characters||[]).join(', '))+'"></label><label class="field">ACTION<textarea data-k="action">'+esc(s.action)+'</textarea></label><label class="field">VISUAL PROMPT<textarea data-k="visual_prompt">'+esc(s.visual_prompt)+'</textarea></label><div class="two"><label class="field">CAMERA<input data-k="camera" value="'+esc(s.camera)+'"></label><label class="field">DURATION (SEC)<input type="number" data-k="duration_seconds" value="'+s.duration_seconds+'"></label></div><label class="field">DIALOGUE<textarea data-k="dialogue">'+esc(s.dialogue)+'</textarea></label><label class="field">CONTINUITY NOTES<textarea data-k="continuity_notes">'+esc(s.continuity_notes)+'</textarea></label></article>').join(''):'<div class="empty">No scenes found for this project.</div>';document.querySelectorAll('.scene [data-k]').forEach(el=>el.addEventListener('change',saveScene))}
-async function openProject(id){try{current=await api('/api/projects/'+id);$('title').value=current.title;$('script').value=current.script;renderScenes();await loadCharacters();await loadTimeline();$('export').disabled=false;show('studio')}catch(e){toast(e.message)}}
+async function openProject(id){try{current=await api('/api/projects/'+id);$('title').value=current.title;$('script').value=current.script;$('breakdown').disabled=false;renderScenes();await loadCharacters();await loadTimeline();$('export').disabled=false;show('studio')}catch(e){toast(e.message)}}
 async function saveScene(e){let card=e.target.closest('.scene'),body={};card.querySelectorAll('[data-k]').forEach(el=>body[el.dataset.k]=el.dataset.k==='characters'?el.value.split(',').map(x=>x.trim()).filter(Boolean):el.type==='number'?Number(el.value):el.value);try{await api('/api/projects/'+current.id+'/scenes/'+card.dataset.id,{method:'PATCH',body:JSON.stringify(body)});toast('Scene saved');refreshAll()}catch(x){toast(x.message)}}
 async function moveScene(id,step){let a=current.scenes,idx=a.findIndex(s=>s.id===id),to=idx+step;if(to<0||to>=a.length)return;[a[idx],a[to]]=[a[to],a[idx]];try{current.scenes=await api('/api/projects/'+current.id+'/scenes/reorder',{method:'POST',body:JSON.stringify(a.map(s=>s.id))});renderScenes()}catch(e){toast(e.message)}}
 async function deleteScene(id){if(!confirm('Delete this scene?'))return;try{current.scenes=await api('/api/projects/'+current.id+'/scenes/'+id,{method:'DELETE'});renderScenes();refreshAll()}catch(e){toast(e.message)}}
