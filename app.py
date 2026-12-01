@@ -97,6 +97,14 @@ class ComfyImageRequest(BaseModel):
     negative_prompt_input: str = "text"
     negative_prompt: str = "low quality, blurry, distorted anatomy, inconsistent character design"
 
+class ComfyVideoRequest(BaseModel):
+    workflow: dict[str, Any]
+    image_node_id: str
+    image_input: str = "image"
+    positive_prompt_node_id: str
+    positive_prompt_input: str = "text"
+    duration_seconds: float = Field(default=4, ge=1, le=30)
+
 def split_script(script: str) -> list[str]:
     pieces=[p.strip() for p in re.split(r"\n\s*\n|(?<=[.!?।])\s+(?=[A-Zअ-ह])", script) if p.strip()]
     return pieces or [script.strip()]
@@ -415,10 +423,99 @@ async def scene_image_status(project_id: str, scene_id: str, prompt_id: str):
     return {"prompt_id": prompt_id, "status": status, "images": outputs}
 
 @app.post("/api/projects/{project_id}/scenes/{scene_id}/generate-video")
-def video_not_configured(project_id: str, scene_id: str):
-    p=get(project_id)
-    if not p or not any(s["id"]==scene_id for s in p["scenes"]): raise HTTPException(404,"Scene not found")
-    raise HTTPException(501,"Video generation is not configured yet. Add a local video model workflow and FFmpeg render pipeline.")
+async def generate_scene_video(project_id: str, scene_id: str, payload: ComfyVideoRequest):
+    p = get(project_id)
+    if not p:
+        raise HTTPException(404, "Project not found")
+    scene = next((s for s in p.get("scenes", []) if s["id"] == scene_id), None)
+    if not scene:
+        raise HTTPException(404, "Scene not found")
+    generated_images = [
+        image
+        for job in scene.get("image_generations", [])
+        if job.get("status") == "completed"
+        for image in job.get("images", [])
+    ]
+    if not generated_images:
+        raise HTTPException(400, "Generate a scene image with ComfyUI before creating an image-to-video clip")
+    source_image = generated_images[-1]
+    workflow = json.loads(json.dumps(payload.workflow))
+    image_node = workflow.get(payload.image_node_id)
+    prompt_node = workflow.get(payload.positive_prompt_node_id)
+    if not isinstance(image_node, dict) or not isinstance(image_node.get("inputs"), dict):
+        raise HTTPException(400, "Image input node ID is missing or has no inputs")
+    if payload.image_input not in image_node["inputs"]:
+        raise HTTPException(400, "Image input field does not exist on the selected node")
+    if not isinstance(prompt_node, dict) or not isinstance(prompt_node.get("inputs"), dict):
+        raise HTTPException(400, "Positive prompt node ID is missing or has no inputs")
+    if payload.positive_prompt_input not in prompt_node["inputs"]:
+        raise HTTPException(400, "Positive prompt input does not exist on the selected node")
+    image_node["inputs"][payload.image_input] = source_image["filename"]
+    motion_prompt = scene.get("action", "") + " " + scene.get("visual_prompt", "")
+    prompt_node["inputs"][payload.positive_prompt_input] = (
+        motion_prompt.strip() + f" Maintain the exact source character identity and costume. Target duration: {payload.duration_seconds:g} seconds."
+    )
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(COMFYUI_URL.rstrip("/") + "/prompt", json={
+                "prompt": workflow,
+                "client_id": str(uuid.uuid4())
+            })
+            response.raise_for_status()
+            result = response.json()
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(502, f"ComfyUI rejected the video workflow: {exc.response.text[:500]}")
+    except Exception as exc:
+        raise HTTPException(503, f"ComfyUI is unavailable from this server: {str(exc)[:300]}")
+    prompt_id = result.get("prompt_id")
+    if not prompt_id:
+        raise HTTPException(502, "ComfyUI did not return a prompt_id")
+    scene.setdefault("video_generations", []).append({
+        "prompt_id": prompt_id,
+        "source_image": source_image,
+        "duration_seconds": payload.duration_seconds,
+        "status": "queued",
+        "created_at": now(),
+        "workflow": "ComfyUI image-to-video"
+    })
+    p["updated_at"] = now()
+    save(p)
+    return {"prompt_id": prompt_id, "status": "queued", "source_image": source_image, "duration_seconds": payload.duration_seconds}
+
+@app.get("/api/projects/{project_id}/scenes/{scene_id}/videos/{prompt_id}")
+async def scene_video_status(project_id: str, scene_id: str, prompt_id: str):
+    p = get(project_id)
+    if not p:
+        raise HTTPException(404, "Project not found")
+    scene = next((s for s in p.get("scenes", []) if s["id"] == scene_id), None)
+    if not scene:
+        raise HTTPException(404, "Scene not found")
+    job = next((j for j in scene.get("video_generations", []) if j.get("prompt_id") == prompt_id), None)
+    if not job:
+        raise HTTPException(404, "Video generation job not found")
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.get(COMFYUI_URL.rstrip("/") + "/history/" + prompt_id)
+            response.raise_for_status()
+            history = response.json()
+    except Exception as exc:
+        raise HTTPException(503, f"Cannot read ComfyUI video job status: {str(exc)[:300]}")
+    entry = history.get(prompt_id, {})
+    outputs = []
+    for node_id, node_output in entry.get("outputs", {}).items():
+        for media in node_output.get("videos", []) + node_output.get("gifs", []):
+            outputs.append({
+                "node_id": node_id,
+                "filename": media.get("filename"),
+                "subfolder": media.get("subfolder", ""),
+                "type": media.get("type", "output"),
+                "url": COMFYUI_URL.rstrip("/") + "/view?" + httpx.QueryParams(media).to_str()
+            })
+    status = "completed" if outputs else ("failed" if entry.get("status", {}).get("status_str") == "error" else "running")
+    job.update({"status": status, "outputs": outputs})
+    p["updated_at"] = now()
+    save(p)
+    return {"prompt_id": prompt_id, "status": status, "outputs": outputs}
 
 
 @app.get("/api/dashboard")
