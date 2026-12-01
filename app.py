@@ -34,7 +34,11 @@ def save(project: dict):
 def get(project_id: str):
     with db() as con:
         row=con.execute("SELECT data FROM projects WHERE id=?", (project_id,)).fetchone()
-    return json.loads(row["data"]) if row else None
+    if not row:
+        return None
+    project = json.loads(row["data"])
+    project.setdefault("characters", [])
+    return project
 
 def all_projects():
     with db() as con:
@@ -63,6 +67,26 @@ class ScenePatch(BaseModel):
     visual_prompt: str | None = None
     dialogue: str | None = None
     duration_seconds: float | None = None
+    continuity_notes: str | None = None
+
+class CharacterInput(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    role: str = ""
+    description: str = ""
+    appearance: str = ""
+    clothing: str = ""
+    personality: str = ""
+    voice: str = ""
+    continuity_notes: str = ""
+
+class CharacterPatch(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    role: str | None = None
+    description: str | None = None
+    appearance: str | None = None
+    clothing: str | None = None
+    personality: str | None = None
+    voice: str | None = None
     continuity_notes: str | None = None
 
 def split_script(script: str) -> list[str]:
@@ -125,7 +149,7 @@ def config():
 @app.post("/api/projects")
 def create_project(payload: ProjectInput):
     if not payload.script.strip(): raise HTTPException(400,"Story script cannot be empty")
-    p={"id":str(uuid.uuid4()),"title":payload.title,"script":payload.script,"language":payload.language,"visual_style":payload.visual_style,"aspect_ratio":payload.aspect_ratio,"scenes":[],"created_at":now(),"updated_at":now()}
+    p={"id":str(uuid.uuid4()),"title":payload.title,"script":payload.script,"language":payload.language,"visual_style":payload.visual_style,"aspect_ratio":payload.aspect_ratio,"scenes":[],"characters":[],"created_at":now(),"updated_at":now()}
     save(p); return p
 
 @app.get("/api/projects")
@@ -143,6 +167,60 @@ async def breakdown(project_id: str):
     if not p: raise HTTPException(404,"Project not found")
     p["scenes"],engine=await make_scenes(p["script"]); p["updated_at"]=now(); save(p)
     return {"project":p,"engine":engine}
+
+@app.get("/api/projects/{project_id}/characters")
+def list_characters(project_id: str):
+    p = get(project_id)
+    if not p:
+        raise HTTPException(404, "Project not found")
+    return p.get("characters", [])
+
+@app.post("/api/projects/{project_id}/characters")
+def create_character(project_id: str, payload: CharacterInput):
+    p = get(project_id)
+    if not p:
+        raise HTTPException(404, "Project not found")
+    name = payload.name.strip()
+    if any(c.get("name", "").casefold() == name.casefold() for c in p.get("characters", [])):
+        raise HTTPException(409, "A character with this name already exists")
+    character = {"id": str(uuid.uuid4()), **payload.model_dump(), "name": name}
+    p.setdefault("characters", []).append(character)
+    p["updated_at"] = now()
+    save(p)
+    return character
+
+@app.patch("/api/projects/{project_id}/characters/{character_id}")
+def update_character(project_id: str, character_id: str, patch: CharacterPatch):
+    p = get(project_id)
+    if not p:
+        raise HTTPException(404, "Project not found")
+    character = next((c for c in p.get("characters", []) if c.get("id") == character_id), None)
+    if not character:
+        raise HTTPException(404, "Character not found")
+    changes = patch.model_dump(exclude_unset=True)
+    if "name" in changes:
+        changes["name"] = changes["name"].strip()
+        if not changes["name"]:
+            raise HTTPException(400, "Character name cannot be empty")
+        if any(c.get("id") != character_id and c.get("name", "").casefold() == changes["name"].casefold() for c in p.get("characters", [])):
+            raise HTTPException(409, "A character with this name already exists")
+    character.update(changes)
+    p["updated_at"] = now()
+    save(p)
+    return character
+
+@app.delete("/api/projects/{project_id}/characters/{character_id}")
+def delete_character(project_id: str, character_id: str):
+    p = get(project_id)
+    if not p:
+        raise HTTPException(404, "Project not found")
+    before = len(p.get("characters", []))
+    p["characters"] = [c for c in p.get("characters", []) if c.get("id") != character_id]
+    if len(p["characters"]) == before:
+        raise HTTPException(404, "Character not found")
+    p["updated_at"] = now()
+    save(p)
+    return {"deleted": True, "characters": p["characters"]}
 
 @app.patch("/api/projects/{project_id}/scenes/{scene_id}")
 def edit_scene(project_id: str, scene_id: str, patch: ScenePatch):
@@ -197,20 +275,6 @@ def dashboard():
         "capabilities":{"script_breakdown":True,"scene_editor":True,"project_export":True,"image_generation":False,"video_rendering":False,"audio_generation":False}
     }
 
-
-@app.get("/api/dashboard")
-def dashboard():
-    items=all_projects()
-    total_scenes=sum(len(p.get("scenes",[])) for p in items)
-    return {
-        "total_projects":len(items),
-        "total_scenes":total_scenes,
-        "projects_with_scenes":sum(1 for p in items if p.get("scenes")),
-        "draft_projects":sum(1 for p in items if not p.get("scenes")),
-        "recent_projects":items[:6],
-        "capabilities":{"script_breakdown":True,"scene_editor":True,"project_export":True,"image_generation":False,"video_rendering":False,"audio_generation":False}
-    }
-
 @app.get("/",response_class=HTMLResponse)
 def home():
     return HTMLResponse("""<!doctype html>
@@ -233,7 +297,27 @@ def home():
 <div style="display:flex;flex-direction:column;gap:14px"><div class="card quick"><div class="eyebrow">START CREATING</div><h2>Have a story in mind?</h2><p>Start with a screenplay. The studio can break it into editable scenes and visual prompts.</p><button class="primary" onclick="show('studio')">Open Story Studio →</button></div><div class="card"><div class="sectionhead"><h2>Service connections</h2><span class="tag">LIVE CHECK</span></div><div class="service"><span>Web application</span><b class="good">Online</b></div><div class="service"><span>Ollama local AI</span><b id="ollamaStatus">Checking</b></div><div class="service"><span>ComfyUI images</span><b id="comfyStatus">Checking</b></div><div class="service"><span>Video renderer</span><b class="bad">Not configured</b></div></div></div></div>
 <div class="card" style="margin-top:16px"><div class="sectionhead"><h2>Development roadmap</h2><button onclick="show('pipeline')">Open pipeline →</button></div><div class="roadmap"><div class="roaditem"><strong>01 · Script to scenes</strong><span class="good">Implemented</span></div><div class="roaditem"><strong>02 · Character consistency</strong><span>Planned</span></div><div class="roaditem"><strong>03 · Scene image generation</strong><span>Planned</span></div><div class="roaditem"><strong>04 · Video generation</strong><span>Planned</span></div><div class="roaditem"><strong>05 · Voice, music and SFX</strong><span>Planned</span></div><div class="roaditem"><strong>06 · Timeline and MP4 export</strong><span>Planned</span></div></div></div>
 </section>
-<section class="view" id="studio"><div class="eyebrow">CREATION WORKSPACE</div><h1>Story Studio</h1><p class="lead">Create a project, generate its scene breakdown, and edit every scene.</p><div class="workspace"><div class="card"><h2>New screenplay</h2><label class="field">PROJECT NAME<input id="title" value="Untitled Story"></label><label class="field">SCRIPT / STORY<textarea id="script" placeholder="Paste your story here. Hindi, Hinglish and English are supported."></textarea></label><div class="two"><label class="field">VISUAL STYLE<select id="style"><option>Cinematic realism</option><option>Photorealistic</option><option>Animation</option><option>Documentary</option></select></label><label class="field">ASPECT RATIO<select id="ratio"><option>16:9</option><option>9:16</option><option>1:1</option></select></label></div><button class="primary" id="make" style="width:100%" onclick="createProject()">✦ Generate scene breakdown</button><p class="muted" style="font-size:11px;margin-top:12px">Scene breakdown uses Ollama if reachable; otherwise the offline fallback is used.</p></div><div class="card"><div class="sectionhead"><h2>Scene editor</h2><div class="toolbar"><button id="export" disabled onclick="exportProject()">Export JSON ↓</button><button onclick="show('projects')">Projects</button></div></div><div id="board" class="empty">Create a project or open one from My Projects. Your editable scene cards will appear here.</div></div></div></section>
+<section class="view" id="studio"><div class="eyebrow">CREATION WORKSPACE</div><h1>Story Studio</h1><p class="lead">Create a project, generate its scene breakdown, and edit every scene.</p><div class="workspace"><div class="card"><h2>New screenplay</h2><label class="field">PROJECT NAME<input id="title" value="Untitled Story"></label><label class="field">SCRIPT / STORY<textarea id="script" placeholder="Paste your story here. Hindi, Hinglish and English are supported."></textarea></label><div class="two"><label class="field">VISUAL STYLE<select id="style"><option>Cinematic realism</option><option>Photorealistic</option><option>Animation</option><option>Documentary</option></select></label><label class="field">ASPECT RATIO<select id="ratio"><option>16:9</option><option>9:16</option><option>1:1</option></select></label></div><button class="primary" id="make" style="width:100%" onclick="createProject()">✦ Generate scene breakdown</button><p class="muted" style="font-size:11px;margin-top:12px">Scene breakdown uses Ollama if reachable; otherwise the offline fallback is used.</p></div><div class="card"><div class="sectionhead"><h2>Scene editor</h2><div class="toolbar"><button id="export" disabled onclick="exportProject()">Export JSON ↓</button><button onclick="show('projects')">Projects</button></div></div><div id="board" class="empty">Create a project or open one from My Projects. Your editable scene cards will appear here.</div></div></div>
+<div class="card" style="margin-top:16px">
+  <div class="sectionhead"><h2>Character Bible</h2><span class="tag">CONTINUITY PROFILES</span></div>
+  <p class="muted" style="font-size:12px">Define recurring characters once. Keep appearance, costume and personality notes consistent across scenes.</p>
+  <div class="two">
+    <label class="field">CHARACTER NAME<input id="charName" placeholder="e.g. Aarav"></label>
+    <label class="field">ROLE<input id="charRole" placeholder="e.g. Protagonist"></label>
+  </div>
+  <div class="two">
+    <label class="field">APPEARANCE<input id="charAppearance" placeholder="Age range, face, hair, build, distinguishing traits"></label>
+    <label class="field">CLOTHING<input id="charClothing" placeholder="Signature outfit, colors, accessories"></label>
+  </div>
+  <div class="two">
+    <label class="field">PERSONALITY<input id="charPersonality" placeholder="Temperament and mannerisms"></label>
+    <label class="field">VOICE<input id="charVoice" placeholder="Voice qualities and speaking style"></label>
+  </div>
+  <label class="field">CHARACTER DESCRIPTION<textarea id="charDescription" style="min-height:70px" placeholder="Background, motivations and defining details"></textarea></label>
+  <label class="field">CONTINUITY RULES<textarea id="charContinuity" style="min-height:70px" placeholder="Details that must not change between scenes"></textarea></label>
+  <div class="toolbar"><button class="primary" onclick="addCharacter()">+ Add character</button><span class="muted" id="charHint">Save a project first to create its character bible.</span></div>
+  <div id="characterList" class="projectlist" style="margin-top:14px"><div class="empty">Open or create a project to manage character profiles.</div></div>
+</div></section>
 <section class="view" id="projects"><div class="eyebrow">YOUR LIBRARY</div><h1>My Projects</h1><p class="lead">Open, inspect and continue saved screenplay projects.</p><div class="card"><div class="sectionhead"><h2>All saved projects</h2><button onclick="loadProjects()">↻ Reload</button></div><div class="projectlist" id="allProjects"><div class="empty">Loading…</div></div></div></section>
 <section class="view" id="testing"><div class="eyebrow">BUILD VERIFICATION</div><h1>Test Center</h1><p class="lead">Check the deployed app and identify which generation components are available.</p><div class="toolsgrid"><div class="card toolcard"><h3>API health check</h3><p>Checks whether the FastAPI service is responding.</p><span class="tag" id="testApi">Not tested</span><hr class="divider"><button onclick="runTests()">Run health test</button></div><div class="card toolcard"><h3>Ollama connection</h3><p>Checks whether the configured Ollama endpoint is reachable from this deployment.</p><span class="tag" id="testOllama">Not tested</span><hr class="divider"><button onclick="runTests()">Test connection</button></div><div class="card toolcard"><h3>Project API</h3><p>Checks whether the project listing endpoint returns a valid response.</p><span class="tag" id="testProjects">Not tested</span><hr class="divider"><button onclick="runTests()">Test project API</button></div><div class="card toolcard"><h3>Video generation</h3><p>The current build has not yet integrated a video model or FFmpeg assembly pipeline.</p><span class="tag">Not implemented</span><hr class="divider"><button disabled>Unavailable in this build</button></div></div><div class="card" style="margin-top:16px"><h2>Test output</h2><pre id="testOutput" class="muted" style="white-space:pre-wrap;line-height:1.7">Run a test to see the response details here.</pre></div></section>
 <section class="view" id="pipeline"><div class="eyebrow">PRODUCTION WORKFLOW</div><h1>Production Pipeline</h1><p class="lead">Current implementation status and the remaining steps to MP4 output.</p><div class="card"><div class="roadmap"><div class="roaditem"><strong>01 · Script ingestion</strong><span class="good">Working · project API</span></div><div class="roaditem"><strong>02 · Scene breakdown</strong><span class="good">Working · Ollama / fallback</span></div><div class="roaditem"><strong>03 · Scene editing</strong><span class="good">Working · edit / reorder / delete</span></div><div class="roaditem"><strong>04 · Character bible</strong><span>Not implemented</span></div><div class="roaditem"><strong>05 · Image generation</strong><span>Not connected to ComfyUI yet</span></div><div class="roaditem"><strong>06 · Video clips</strong><span>Video model not configured</span></div><div class="roaditem"><strong>07 · Narration and sound</strong><span>TTS / music / SFX not implemented</span></div><div class="roaditem"><strong>08 · Final render</strong><span>FFmpeg timeline not implemented</span></div><div class="roaditem"><strong>09 · Export MP4</strong><span>Not implemented</span></div></div></div><div class="card" style="margin-top:16px"><h2>Deployment environment</h2><div class="service"><span>Hosting</span><b>Render · Singapore · Free</b></div><div class="service"><span>Backend</span><b>Python / FastAPI</b></div><div class="service"><span>Database</span><b>SQLite · ephemeral free disk</b></div><div class="service"><span>Source control</span><b>GitHub · main branch</b></div></div></section>
@@ -245,12 +329,16 @@ document.querySelectorAll('.nav').forEach(b=>b.addEventListener('click',()=>show
 function projectRow(p){let count=(p.scenes||[]).length;return '<div class="projectrow" onclick="openProject(\''+p.id+'\')"><div class="fileicon">▤</div><div class="projectmeta"><div class="projectname">'+esc(p.title)+'</div><div class="projectsub">'+count+' scenes · Updated '+new Date(p.updated_at).toLocaleString()+'</div></div><span class="pill '+(count?'':'draft')+'">'+(count?'SCENES READY':'DRAFT')+'</span></div>'}
 async function refreshAll(){try{let [d,h]=await Promise.all([api('/api/dashboard'),api('/health')]);projectsCache=d.recent_projects||[];$('statProjects').textContent=d.total_projects;$('statScenes').textContent=d.total_scenes;$('statReady').textContent=d.projects_with_scenes;$('statStatus').textContent='ONLINE';$('ollamaStatus').textContent=h.ollama_connected?'Connected':'Offline';$('ollamaStatus').className=h.ollama_connected?'good':'bad';$('comfyStatus').textContent=h.comfyui_connected?'Connected':'Offline';$('comfyStatus').className=h.comfyui_connected?'good':'bad';$('sideStatus').innerHTML='<span class="good">● Service online</span>';let html=projectsCache.length?projectsCache.map(projectRow).join(''):'<div class="empty">No projects yet.<br>Start your first story using the New project button.</div>';$('recentProjects').innerHTML=html}catch(e){$('statStatus').textContent='ERROR';$('sideStatus').textContent='API check failed';toast(e.message)}}
 async function loadProjects(){try{projectsCache=await api('/api/projects');$('allProjects').innerHTML=projectsCache.length?projectsCache.map(projectRow).join(''):'<div class="empty">No projects yet. Create your first screenplay project.</div>'}catch(e){toast(e.message)}}
-async function createProject(){let script=$('script').value.trim();if(!script)return toast('Paste a story first.');$('make').disabled=true;$('make').textContent='Generating scenes…';try{current=await api('/api/projects',{method:'POST',body:JSON.stringify({title:$('title').value,script,visual_style:$('style').value,aspect_ratio:$('ratio').value})});let result=await api('/api/projects/'+current.id+'/breakdown',{method:'POST'});current=result.project;renderScenes();$('export').disabled=false;toast('Project created · '+result.engine);refreshAll()}catch(e){toast(e.message)}finally{$('make').disabled=false;$('make').textContent='✦ Generate scene breakdown'}}
+async function createProject(){let script=$('script').value.trim();if(!script)return toast('Paste a story first.');$('make').disabled=true;$('make').textContent='Generating scenes…';try{current=await api('/api/projects',{method:'POST',body:JSON.stringify({title:$('title').value,script,visual_style:$('style').value,aspect_ratio:$('ratio').value})});let result=await api('/api/projects/'+current.id+'/breakdown',{method:'POST'});current=result.project;renderScenes();await loadCharacters();$('export').disabled=false;toast('Project created · '+result.engine);refreshAll()}catch(e){toast(e.message)}finally{$('make').disabled=false;$('make').textContent='✦ Generate scene breakdown'}}
 function renderScenes(){let a=current?.scenes||[];$('board').className='';$('board').innerHTML=a.length?a.map((s,i)=>'<article class="scene" data-id="'+s.id+'"><div class="scenehead"><span>SCENE '+String(i+1).padStart(2,'0')+'</span><div class="toolbar"><button onclick="moveScene(\''+s.id+'\',-1)">↑</button><button onclick="moveScene(\''+s.id+'\',1)">↓</button><button onclick="deleteScene(\''+s.id+'\')">Delete</button></div></div><label class="field">TITLE<input data-k="title" value="'+esc(s.title)+'"></label><div class="two"><label class="field">LOCATION<input data-k="location" value="'+esc(s.location)+'"></label><label class="field">TIME OF DAY<input data-k="time_of_day" value="'+esc(s.time_of_day)+'"></label></div><label class="field">CHARACTERS<input data-k="characters" value="'+esc((s.characters||[]).join(', '))+'"></label><label class="field">ACTION<textarea data-k="action">'+esc(s.action)+'</textarea></label><label class="field">VISUAL PROMPT<textarea data-k="visual_prompt">'+esc(s.visual_prompt)+'</textarea></label><div class="two"><label class="field">CAMERA<input data-k="camera" value="'+esc(s.camera)+'"></label><label class="field">DURATION (SEC)<input type="number" data-k="duration_seconds" value="'+s.duration_seconds+'"></label></div><label class="field">DIALOGUE<textarea data-k="dialogue">'+esc(s.dialogue)+'</textarea></label><label class="field">CONTINUITY NOTES<textarea data-k="continuity_notes">'+esc(s.continuity_notes)+'</textarea></label></article>').join(''):'<div class="empty">No scenes found for this project.</div>';document.querySelectorAll('.scene [data-k]').forEach(el=>el.addEventListener('change',saveScene))}
-async function openProject(id){try{current=await api('/api/projects/'+id);$('title').value=current.title;$('script').value=current.script;renderScenes();$('export').disabled=false;show('studio')}catch(e){toast(e.message)}}
+async function openProject(id){try{current=await api('/api/projects/'+id);$('title').value=current.title;$('script').value=current.script;renderScenes();await loadCharacters();$('export').disabled=false;show('studio')}catch(e){toast(e.message)}}
 async function saveScene(e){let card=e.target.closest('.scene'),body={};card.querySelectorAll('[data-k]').forEach(el=>body[el.dataset.k]=el.dataset.k==='characters'?el.value.split(',').map(x=>x.trim()).filter(Boolean):el.type==='number'?Number(el.value):el.value);try{await api('/api/projects/'+current.id+'/scenes/'+card.dataset.id,{method:'PATCH',body:JSON.stringify(body)});toast('Scene saved');refreshAll()}catch(x){toast(x.message)}}
 async function moveScene(id,step){let a=current.scenes,idx=a.findIndex(s=>s.id===id),to=idx+step;if(to<0||to>=a.length)return;[a[idx],a[to]]=[a[to],a[idx]];try{current.scenes=await api('/api/projects/'+current.id+'/scenes/reorder',{method:'POST',body:JSON.stringify(a.map(s=>s.id))});renderScenes()}catch(e){toast(e.message)}}
 async function deleteScene(id){if(!confirm('Delete this scene?'))return;try{current.scenes=await api('/api/projects/'+current.id+'/scenes/'+id,{method:'DELETE'});renderScenes();refreshAll()}catch(e){toast(e.message)}}
+async function loadCharacters(){if(!current){$('characterList').innerHTML='<div class="empty">Create or open a project first.</div>';return}try{let chars=await api('/api/projects/'+current.id+'/characters');$('characterList').innerHTML=chars.length?chars.map(c=>'<div class="projectrow"><div class="fileicon">♙</div><div class="projectmeta"><div class="projectname">'+esc(c.name)+' · '+esc(c.role||'Character')+'</div><div class="projectsub">'+esc(c.appearance||c.description||'No appearance notes yet')+'</div><div class="projectsub">Costume: '+esc(c.clothing||'Not defined')+'</div></div><button onclick="editCharacter(\\''+c.id+'\\')">Edit</button><button onclick="removeCharacter(\\''+c.id+'\\')">Delete</button></div>').join(''):'<div class="empty">No character profiles yet. Add recurring characters above.</div>'}catch(e){toast(e.message)}}
+async function addCharacter(){if(!current)return toast('Create or open a project first.');let body={name:$('charName').value.trim(),role:$('charRole').value,appearance:$('charAppearance').value,clothing:$('charClothing').value,personality:$('charPersonality').value,voice:$('charVoice').value,description:$('charDescription').value,continuity_notes:$('charContinuity').value};if(!body.name)return toast('Character name is required.');try{await api('/api/projects/'+current.id+'/characters',{method:'POST',body:JSON.stringify(body)});['charName','charRole','charAppearance','charClothing','charPersonality','charVoice','charDescription','charContinuity'].forEach(id=>$(id).value='');await loadCharacters();refreshAll();toast('Character profile saved')}catch(e){toast(e.message)}}
+async function editCharacter(id){let chars=await api('/api/projects/'+current.id+'/characters'),c=chars.find(x=>x.id===id);if(!c)return;let name=prompt('Character name',c.name);if(name===null)return;let appearance=prompt('Appearance / identity traits',c.appearance||'');if(appearance===null)return;let clothing=prompt('Signature clothing',c.clothing||'');if(clothing===null)return;let continuity_notes=prompt('Continuity rules',c.continuity_notes||'');if(continuity_notes===null)return;try{await api('/api/projects/'+current.id+'/characters/'+id,{method:'PATCH',body:JSON.stringify({name,appearance,clothing,continuity_notes})});await loadCharacters();toast('Character profile updated')}catch(e){toast(e.message)}}
+async function removeCharacter(id){if(!confirm('Delete this character profile? Scene text references will remain unchanged.'))return;try{await api('/api/projects/'+current.id+'/characters/'+id,{method:'DELETE'});await loadCharacters();toast('Character profile deleted')}catch(e){toast(e.message)}}
 function exportProject(){if(current)location.href='/api/projects/'+current.id+'/export'}
 async function runTests(){let out=[];for(const [label,url] of [['API health','/health'],['Ollama status','/health'],['Project API','/api/projects']]){try{let r=await fetch(url),d=await r.json();out.push(label+': HTTP '+r.status+' · '+(url==='/api/projects'?(Array.isArray(d)?d.length+' projects':'Unexpected response'):JSON.stringify(d)));if(label==='API health')$('testApi').textContent=r.ok?'Passed':'Failed';if(label==='Ollama status')$('testOllama').textContent=d.ollama_connected?'Connected':'Offline';if(label==='Project API')$('testProjects').textContent=r.ok?'Passed':'Failed'}catch(e){out.push(label+': ERROR '+e.message)}}$('testOutput').textContent=out.join('\n');}
 refreshAll();</script></body></html>""")
