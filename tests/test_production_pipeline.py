@@ -22,6 +22,23 @@ class ProductionPipelineTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.client_context.__exit__(None, None, None)
 
+    def test_project_creation_saves_draft_before_scene_breakdown(self):
+        response = self.client.post("/api/projects", json={
+            "title": "Saved draft test",
+            "script": "A story that should be saved before breakdown."
+        })
+        self.assertEqual(response.status_code, 200, response.text)
+        project = response.json()
+        self.assertEqual(project["scenes"], [])
+        stored = self.client.get(f"/api/projects/{project['id']}")
+        self.assertEqual(stored.status_code, 200, stored.text)
+        self.assertEqual(stored.json()["script"], "A story that should be saved before breakdown.")
+
+    def test_storage_status_endpoint(self):
+        response = self.client.get("/api/storage")
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn(response.json()["provider"], {"local_filesystem", "vercel_blob"})
+
     def test_screenplay_character_timeline_to_mp4(self):
         project_response = self.client.post("/api/projects", json={
             "title": "Pipeline integration test",
