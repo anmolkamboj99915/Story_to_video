@@ -89,15 +89,25 @@ def now():
 def upload_blob(pathname: str, content: bytes, content_type: str) -> dict:
     if not BLOB_READ_WRITE_TOKEN:
         raise RuntimeError("Vercel Blob is not configured. Set BLOB_READ_WRITE_TOKEN in Render.")
-    safe_path = quote(pathname.lstrip("/"), safe="/")
+    safe_path = pathname.lstrip("/")
+    token_parts = BLOB_READ_WRITE_TOKEN.split("_")
+    if len(token_parts) < 5 or token_parts[:3] != ["vercel", "blob", "rw"]:
+        raise RuntimeError("BLOB_READ_WRITE_TOKEN format is invalid for a Vercel Blob read/write token.")
+    store_id = token_parts[3]
     try:
         with httpx.Client(timeout=180) as client:
             response = client.put(
-                f"https://blob.vercel-storage.com/{safe_path}",
+                "https://vercel.com/api/blob/",
+                params={"pathname": safe_path},
                 content=content,
                 headers={
                     "Authorization": f"Bearer {BLOB_READ_WRITE_TOKEN}",
-                    "x-api-version": "7",
+                    "x-api-version": "13",
+                    "x-vercel-blob-store-id": store_id,
+                    "x-vercel-blob-access": "public",
+                    "x-api-blob-request-id": f"{store_id}:{uuid.uuid4().hex}",
+                    "x-api-blob-request-attempt": "0",
+                    "x-content-length": str(len(content)),
                     "x-content-type": content_type or "application/octet-stream",
                     "Content-Type": "application/octet-stream",
                 },
