@@ -673,7 +673,11 @@ def render_project(project_id: str, payload: RenderInput):
     video_labels = []
     audio_labels = []
     duration = max(float(c["start_seconds"]) + float(c["duration_seconds"]) for c in clips)
-    command = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
+    command = [
+        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i",
+        f"color=c=black:s={payload.width}x{payload.height}:r={payload.fps}:d={duration}"
+    ]
     for clip in clips:
         url = str(clip.get("asset_url", ""))
         filename = Path(url.split("?", 1)[0]).name
@@ -688,13 +692,13 @@ def render_project(project_id: str, payload: RenderInput):
                 command += ["-loop", "1", "-t", str(length), "-i", str(source)]
             else:
                 command += ["-stream_loop", "-1", "-t", str(length), "-i", str(source)]
-            inputs.append((media_kind, clip, len(inputs)))
+            inputs.append((media_kind, clip, len(inputs) + 1))
         elif media_kind in {"voice", "music", "sfx"}:
             command += ["-i", str(source)]
             inputs.append((media_kind, clip, len(inputs)))
     if not inputs:
         raise HTTPException(400, "No renderable media clips found")
-    filters.append(f"color=c=black:s={payload.width}x{payload.height}:r={payload.fps}:d={duration}[base0]")
+    filters.append("[0:v]setpts=PTS-STARTPTS[base0]")
     base = "base0"
     video_index = 0
     for media_kind, clip, input_index in inputs:
