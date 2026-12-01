@@ -36,8 +36,14 @@ The ComfyUI adapter accepts workflows exported in **API format**. In Story Studi
 
 The server must be able to reach ComfyUI through `COMFYUI_URL`. A ComfyUI instance running at `127.0.0.1` on your own PC is **not** reachable from Render. For Render, configure a secured, publicly reachable HTTPS ComfyUI endpoint. Do not expose an unauthenticated ComfyUI instance to the public internet.
 
+## Persistent media storage
+
+Create a Vercel Blob store in the Singapore region and generate a Read/Write token for that store. Add the token to the Render web service as the secret environment variable `BLOB_READ_WRITE_TOKEN`. Never commit this token to GitHub or paste it into chat. After Render restarts, `GET /api/storage` should report `provider: vercel_blob`, `connected: true`, and `persistent: true`.
+
+When configured, uploaded images, audio and video clips are stored in Vercel Blob and the project timeline saves their public Blob URLs in PostgreSQL. During MP4 rendering, the service downloads those assets into a temporary render cache, runs FFmpeg, then uploads the completed MP4 back to Blob. The API returns the persistent MP4 URL. Without the token, local filesystem mode remains available for development and tests but is not persistent on Render Free.
+
 ## Timeline and rendering
-Upload media into the app, add it to a timeline track and set its start time/duration. The render endpoint composites image/video tracks over a 16:9 canvas and mixes voice/music/SFX audio tracks into an MP4. Timeline media and render outputs are stored on the service filesystem.
+Upload media into the app, add it to a timeline track and set its start time/duration. The render endpoint composites image/video tracks over the selected canvas and mixes voice/music/SFX audio tracks into an MP4.
 
 ## Deployment limitations
 - Render Free uses an ephemeral filesystem. Uploaded assets, rendered videos and SQLite project data can be lost when the service restarts or redeploys.
