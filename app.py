@@ -3,14 +3,18 @@ import json, os, re, sqlite3, uuid, shutil, subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 import httpx
 import imageio_ffmpeg
+import psycopg
+from psycopg.rows import dict_row
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, FileResponse
 from pydantic import BaseModel, Field
 
 APP_NAME = os.getenv("APP_NAME", "Story to Cinema")
 DB_PATH = os.getenv("DATABASE_PATH", "story_to_cinema.db")
+DATABASE_URL = os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b")
 COMFYUI_URL = os.getenv("COMFYUI_URL", "http://127.0.0.1:8188")
@@ -20,13 +24,41 @@ MAX_UPLOAD_BYTES = 100 * 1024 * 1024
 
 app = FastAPI(title=APP_NAME, version="0.2.0")
 
+class PostgresConnection:
+    """Small SQLite-compatible connection adapter for the existing project queries."""
+    def __init__(self, connection):
+        self.connection = connection
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            if exc_type:
+                self.connection.rollback()
+            else:
+                self.connection.commit()
+        finally:
+            self.connection.close()
+        return False
+
+    def execute(self, query, params=()):
+        return self.connection.execute(query.replace("?", "%s"), params)
+
 def db():
+    if DATABASE_URL:
+        parts = urlsplit(DATABASE_URL)
+        query = dict(parse_qsl(parts.query, keep_blank_values=True))
+        query.setdefault("sslmode", "require")
+        dsn = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
+        return PostgresConnection(psycopg.connect(dsn, row_factory=dict_row, connect_timeout=10))
     con = sqlite3.connect(DB_PATH)
     con.row_factory = sqlite3.Row
     return con
 
 def init_db():
-    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+    if not DATABASE_URL:
+        Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
     with db() as con:
         con.execute("CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at TEXT NOT NULL)")
 
