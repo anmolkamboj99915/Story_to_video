@@ -284,13 +284,29 @@ def startup():
 @app.get("/health")
 @app.get("/api/health")
 async def health():
-    status={"status":"ok","ollama_connected":False,"comfyui_connected":False,"generation":"local adapters"}
+    status={"status":"ok","database_connected":False,"database_engine":"postgresql" if DATABASE_URL else "sqlite","ollama_connected":False,"comfyui_connected":False,"generation":"local adapters"}
+    try:
+        with db() as con:
+            con.execute("SELECT 1")
+        status["database_connected"] = True
+    except Exception as exc:
+        status["database_error"] = str(exc)[:240]
+        status["status"] = "degraded"
     async with httpx.AsyncClient(timeout=2) as client:
         try: status["ollama_connected"]=(await client.get(OLLAMA_URL.rstrip("/")+"/api/tags")).status_code==200
         except Exception: pass
         try: status["comfyui_connected"]=(await client.get(COMFYUI_URL.rstrip("/")+"/system_stats")).status_code==200
         except Exception: pass
     return status
+
+@app.get("/api/database")
+def database_status():
+    try:
+        with db() as con:
+            con.execute("SELECT 1")
+        return {"connected": True, "engine": "postgresql" if DATABASE_URL else "sqlite", "persistent": bool(DATABASE_URL)}
+    except Exception as exc:
+        raise HTTPException(503, f"Database connection failed: {str(exc)[:240]}")
 
 @app.get("/api/config")
 def config():
