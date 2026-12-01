@@ -1,17 +1,30 @@
 # Story to Cinema
 
-The application source is bundled in `story-to-video-source.tar.gz`. Extract it to work with the normal source tree:
+A local-first Python/FastAPI studio for converting a screenplay into an editable cinematic scene board.
 
-```bash
-tar -xzf story-to-video-source.tar.gz
+## Features
+- Paste a story or screenplay in Hindi, Hinglish, or English.
+- Break it into scenes using an optional local Ollama model, with an offline fallback.
+- Edit scene titles, locations, action, characters, dialogue, camera, duration, and visual prompts.
+- Reorder and delete scenes.
+- Save projects in SQLite and export project data as JSON.
+- Health endpoint at `/health`.
+
+## Run locally
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+uvicorn app:app --reload
 ```
+Open http://127.0.0.1:8000.
 
-The archive contains the FastAPI application, browser UI, SQLite storage layer, Ollama scene analysis adapter, ComfyUI image workflow adapter, tests, Dockerfile, and full project documentation.
+## Optional local AI
+Set `OLLAMA_URL` and `OLLAMA_MODEL` to use Ollama. Without it the deterministic offline scene splitter works.
+ComfyUI and local image generation are not wired into this minimal deployment yet.
+
+## Honest capability boundary
+The current build implements screenplay breakdown, editable scenes, project storage, reordering, and JSON export. A real video render pipeline (video model orchestration, audio/TTS, and FFmpeg assembly) is not implemented yet; the video endpoint returns HTTP 501 instead of pretending to generate a video.
 
 ## Render
-
-The root `render.yaml` extracts the application archive during the build, installs Python dependencies, and starts FastAPI. The hosted service provides the web UI/API only; local Ollama and ComfyUI services must run separately. Render's free filesystem is ephemeral, so database data is not durable across restarts/redeploys.
-
-## Current capability boundary
-
-The application converts scripts into editable scenes and can submit image workflows to a locally configured ComfyUI instance. Actual video generation, audio synthesis, and final FFmpeg assembly are not yet implemented. The API explicitly reports video generation as not configured instead of returning fake output.
+The repository includes `render.yaml` for a free Singapore-region web service. Render's free filesystem is ephemeral: SQLite project data may be lost on restart/redeploy. Local Ollama is not hosted on Render by this service.
