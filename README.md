@@ -1,16 +1,22 @@
 # Story to Cinema
 
-A local-first Python/FastAPI studio for converting a screenplay into an editable cinematic scene board.
+A FastAPI screenplay-to-cinema workspace with character continuity, ComfyUI workflow adapters, a multi-track media timeline and FFmpeg MP4 export.
 
-## Features
-- Paste a story or screenplay in Hindi, Hinglish, or English.
-- Break it into scenes using an optional local Ollama model, with an offline fallback.
-- Edit scene titles, locations, action, characters, dialogue, camera, duration, and visual prompts.
-- Reorder and delete scenes.
-- Save projects in SQLite and export project data as JSON.
-- Health endpoint at `/health`.
+## Implemented
+- Screenplay breakdown using Ollama when reachable, with an offline fallback.
+- Editable scenes, scene ordering and project JSON export.
+- Project Character Bible with appearance, clothing, personality, voice and continuity rules.
+- Character Bible context injected into AI scene breakdown and visual prompts.
+- ComfyUI API workflow adapters for scene images, image-to-video and audio generation.
+- Configurable workflow JSON, prompt-node mapping and image checkpoint/model-node override in Story Studio.
+- Per-scene generation actions in the scene editor.
+- Multi-track timeline for video, images, voice, music and SFX.
+- Media upload endpoint with a 100 MB per-file limit.
+- FFmpeg MP4 rendering using the bundled imageio-ffmpeg executable.
+- MP4 preview and download endpoint.
+- GitHub Actions checks for Python compilation, embedded JavaScript syntax and an end-to-end screenplay-to-MP4 integration test.
 
-## Run locally
+## Run locally (Windows PowerShell)
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\Activate.ps1
@@ -19,12 +25,22 @@ uvicorn app:app --reload
 ```
 Open http://127.0.0.1:8000.
 
-## Optional local AI
-Set `OLLAMA_URL` and `OLLAMA_MODEL` to use Ollama. Without it the deterministic offline scene splitter works.
-ComfyUI and local image generation are not wired into this minimal deployment yet.
+## ComfyUI configuration
+The ComfyUI adapter accepts workflows exported in **API format**. In Story Studio, paste the image, image-to-video and audio workflows and configure the relevant node IDs/input names. For image generation, the optional model node fields let you override a checkpoint input.
 
-## Honest capability boundary
-The current build implements screenplay breakdown, editable scenes, project storage, reordering, and JSON export. A real video render pipeline (video model orchestration, audio/TTS, and FFmpeg assembly) is not implemented yet; the video endpoint returns HTTP 501 instead of pretending to generate a video.
+The server must be able to reach ComfyUI through `COMFYUI_URL`. A ComfyUI instance running at `127.0.0.1` on your own PC is **not** reachable from Render. For Render, configure a secured, publicly reachable HTTPS ComfyUI endpoint. Do not expose an unauthenticated ComfyUI instance to the public internet.
 
-## Render
-The repository includes `render.yaml` for a free Singapore-region web service. Render's free filesystem is ephemeral: SQLite project data may be lost on restart/redeploy. Local Ollama is not hosted on Render by this service.
+## Timeline and rendering
+Upload media into the app, add it to a timeline track and set its start time/duration. The render endpoint composites image/video tracks over a 16:9 canvas and mixes voice/music/SFX audio tracks into an MP4. Timeline media and render outputs are stored on the service filesystem.
+
+## Deployment limitations
+- Render Free uses an ephemeral filesystem. Uploaded assets, rendered videos and SQLite project data can be lost when the service restarts or redeploys.
+- Free hosting has limited CPU/RAM and is not suitable for long or high-resolution renders. Use short low-resolution tests first.
+- ComfyUI generation requires the relevant ComfyUI custom nodes, checkpoints, video models and audio models to be installed on the ComfyUI host.
+- Workflow adapters submit user-provided API workflows; they do not install or download model weights automatically.
+
+## Verification
+GitHub Actions runs:
+1. Python syntax compilation.
+2. Embedded browser JavaScript syntax validation.
+3. An integration test that creates a project and character, performs deterministic scene breakdown, uploads a test image, stores a timeline clip, renders an MP4 with FFmpeg and downloads the output.
