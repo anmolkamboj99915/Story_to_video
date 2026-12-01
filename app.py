@@ -695,7 +695,7 @@ def render_project(project_id: str, payload: RenderInput):
             inputs.append((media_kind, clip, len(inputs) + 1))
         elif media_kind in {"voice", "music", "sfx"}:
             command += ["-i", str(source)]
-            inputs.append((media_kind, clip, len(inputs)))
+            inputs.append((media_kind, clip, len(inputs) + 1))
     if not inputs:
         raise HTTPException(400, "No renderable media clips found")
     filters.append("[0:v]setpts=PTS-STARTPTS[base0]")
