@@ -105,6 +105,27 @@ class ComfyVideoRequest(BaseModel):
     positive_prompt_input: str = "text"
     duration_seconds: float = Field(default=4, ge=1, le=30)
 
+class ComfyAudioRequest(BaseModel):
+    workflow: dict[str, Any]
+    prompt_node_id: str
+    prompt_input: str = "text"
+    text: str
+    duration_seconds: float = Field(default=8, ge=1, le=180)
+    output_kind: str = "audio"
+
+class TimelineClip(BaseModel):
+    id: str | None = None
+    scene_id: str | None = None
+    track: str = "video"
+    media_kind: str
+    asset_url: str
+    start_seconds: float = Field(ge=0)
+    duration_seconds: float = Field(gt=0, le=3600)
+    volume: float = Field(default=1, ge=0, le=2)
+
+class TimelineInput(BaseModel):
+    clips: list[TimelineClip] = []
+
 def split_script(script: str) -> list[str]:
     pieces=[p.strip() for p in re.split(r"\n\s*\n|(?<=[.!?।])\s+(?=[A-Zअ-ह])", script) if p.strip()]
     return pieces or [script.strip()]
@@ -517,6 +538,115 @@ async def scene_video_status(project_id: str, scene_id: str, prompt_id: str):
     save(p)
     return {"prompt_id": prompt_id, "status": status, "outputs": outputs}
 
+
+@app.post("/api/projects/{project_id}/scenes/{scene_id}/generate-audio")
+async def generate_scene_audio(project_id: str, scene_id: str, payload: ComfyAudioRequest):
+    p = get(project_id)
+    if not p:
+        raise HTTPException(404, "Project not found")
+    scene = next((s for s in p.get("scenes", []) if s["id"] == scene_id), None)
+    if not scene:
+        raise HTTPException(404, "Scene not found")
+    workflow = json.loads(json.dumps(payload.workflow))
+    prompt_node = workflow.get(payload.prompt_node_id)
+    if not isinstance(prompt_node, dict) or not isinstance(prompt_node.get("inputs"), dict):
+        raise HTTPException(400, "Audio prompt node ID is missing or has no inputs")
+    if payload.prompt_input not in prompt_node["inputs"]:
+        raise HTTPException(400, "Audio prompt input does not exist on the selected node")
+    prompt_node["inputs"][payload.prompt_input] = payload.text
+    try:
+        async with httpx.AsyncClient(timeout=30) as client:
+            response = await client.post(COMFYUI_URL.rstrip("/") + "/prompt", json={
+                "prompt": workflow,
+                "client_id": str(uuid.uuid4())
+            })
+            response.raise_for_status()
+            result = response.json()
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(502, f"ComfyUI rejected the audio workflow: {exc.response.text[:500]}")
+    except Exception as exc:
+        raise HTTPException(503, f"ComfyUI is unavailable from this server: {str(exc)[:300]}")
+    prompt_id = result.get("prompt_id")
+    if not prompt_id:
+        raise HTTPException(502, "ComfyUI did not return a prompt_id")
+    scene.setdefault("audio_generations", []).append({
+        "prompt_id": prompt_id,
+        "text": payload.text,
+        "duration_seconds": payload.duration_seconds,
+        "output_kind": payload.output_kind,
+        "status": "queued",
+        "created_at": now()
+    })
+    p["updated_at"] = now()
+    save(p)
+    return {"prompt_id": prompt_id, "status": "queued"}
+
+@app.get("/api/projects/{project_id}/scenes/{scene_id}/audio/{prompt_id}")
+async def scene_audio_status(project_id: str, scene_id: str, prompt_id: str):
+    p = get(project_id)
+    if not p:
+        raise HTTPException(404, "Project not found")
+    scene = next((s for s in p.get("scenes", []) if s["id"] == scene_id), None)
+    if not scene:
+        raise HTTPException(404, "Scene not found")
+    job = next((j for j in scene.get("audio_generations", []) if j.get("prompt_id") == prompt_id), None)
+    if not job:
+        raise HTTPException(404, "Audio generation job not found")
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            response = await client.get(COMFYUI_URL.rstrip("/") + "/history/" + prompt_id)
+            response.raise_for_status()
+            history = response.json()
+    except Exception as exc:
+        raise HTTPException(503, f"Cannot read ComfyUI audio job status: {str(exc)[:300]}")
+    entry = history.get(prompt_id, {})
+    outputs = []
+    for node_id, node_output in entry.get("outputs", {}).items():
+        for media_key in ("audio", "files"):
+            for media in node_output.get(media_key, []):
+                if isinstance(media, dict) and media.get("filename"):
+                    outputs.append({
+                        "node_id": node_id,
+                        "filename": media.get("filename"),
+                        "subfolder": media.get("subfolder", ""),
+                        "type": media.get("type", "output"),
+                        "url": COMFYUI_URL.rstrip("/") + "/view?" + httpx.QueryParams(media).to_str()
+                    })
+    status = "completed" if outputs else ("failed" if entry.get("status", {}).get("status_str") == "error" else "running")
+    job.update({"status": status, "outputs": outputs})
+    p["updated_at"] = now()
+    save(p)
+    return {"prompt_id": prompt_id, "status": status, "outputs": outputs}
+
+@app.get("/api/projects/{project_id}/timeline")
+def get_timeline(project_id: str):
+    p = get(project_id)
+    if not p:
+        raise HTTPException(404, "Project not found")
+    return p.get("timeline", {"clips": []})
+
+@app.put("/api/projects/{project_id}/timeline")
+def save_timeline(project_id: str, payload: TimelineInput):
+    p = get(project_id)
+    if not p:
+        raise HTTPException(404, "Project not found")
+    valid_scene_ids = {scene["id"] for scene in p.get("scenes", [])}
+    clips = []
+    for clip in payload.clips:
+        if clip.scene_id and clip.scene_id not in valid_scene_ids:
+            raise HTTPException(400, f"Unknown scene_id: {clip.scene_id}")
+        if clip.media_kind not in {"image", "video", "voice", "music", "sfx"}:
+            raise HTTPException(400, f"Unsupported media_kind: {clip.media_kind}")
+        item = clip.model_dump()
+        item["id"] = item.get("id") or str(uuid.uuid4())
+        clips.append(item)
+    clips.sort(key=lambda item: (item["track"], item["start_seconds"]))
+    p["timeline"] = {"clips": clips, "duration_seconds": max(
+        (c["start_seconds"] + c["duration_seconds"] for c in clips), default=0
+    )}
+    p["updated_at"] = now()
+    save(p)
+    return p["timeline"]
 
 @app.get("/api/dashboard")
 def dashboard():
