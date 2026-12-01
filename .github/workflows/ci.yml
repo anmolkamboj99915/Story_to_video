@@ -1,0 +1,36 @@
+name: Story to Cinema CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Compile Python
+        run: python -m py_compile app.py tests/test_production_pipeline.py
+      - name: Validate embedded browser JavaScript
+        run: |
+          python - <<'PY'
+          import re
+          source = open("app.py", encoding="utf-8").read()
+          match = re.search(r'<script>(.*?)</script>', source, re.S)
+          if not match:
+              raise SystemExit("Inline application script not found")
+          open("/tmp/story-to-cinema.js", "w", encoding="utf-8").write(match.group(1))
+          PY
+          node --check /tmp/story-to-cinema.js
+      - name: Run end-to-end pipeline test
+        run: python -m unittest discover -s tests -v
