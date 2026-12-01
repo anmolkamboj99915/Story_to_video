@@ -16,6 +16,12 @@ A FastAPI screenplay-to-cinema workspace with character continuity, ComfyUI work
 - MP4 preview and download endpoint.
 - GitHub Actions checks for Python compilation, embedded JavaScript syntax and an end-to-end screenplay-to-MP4 integration test.
 
+## Database configuration
+
+Production persistence uses PostgreSQL through the `DATABASE_URL` environment variable (a Neon PostgreSQL connection string works). The app uses Psycopg 3 and creates its `projects` table automatically at startup. If `DATABASE_URL` is not set, the app falls back to local SQLite for development.
+
+For the Render deployment, add `DATABASE_URL` under the service's Environment settings using the pooled PostgreSQL connection string from your Neon database. Keep the connection string secret; do not commit it to GitHub. After the variable is saved, Render restarts/redeploys the service and `/api/database` reports the active database engine and connection state.
+
 ## Run locally (Windows PowerShell)
 ```powershell
 py -3.12 -m venv .venv
