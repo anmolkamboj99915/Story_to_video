@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: story-to-video
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: tar -xzf story-to-video-source.tar.gz && pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.10
+      - key: APP_NAME
+        value: Story to Cinema
+      - key: DATABASE_URL
+        value: sqlite:///./story_to_cinema.db
